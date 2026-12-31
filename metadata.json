@@ -1,0 +1,6 @@
+{
+  "name": "Hospital Nightmare",
+  "description": "3D first-person survival horror game set in an abandoned hospital with procedural PBR geometry, smart stalker AI, and offline Android WebView gameplay.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
