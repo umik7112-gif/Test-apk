@@ -48,7 +48,7 @@ class HospitalNightmareApp {
       this.audio,
       (x, z, loudness) => this.enemy.hearSound(x, z, loudness)
     );
-    this.gameScene.applyQuality(this.perf.getPreset(), this.player.flashlight, this.texLib);
+    this.gameScene.applyQuality(this.perf.getPreset(), this.player, this.texLib);
 
     this.interaction = new InteractionSystem(
       this.gameScene.camera,
@@ -90,7 +90,7 @@ class HospitalNightmareApp {
     });
 
     this.perf.onChange((preset) => {
-      this.gameScene.applyQuality(preset, this.player.flashlight, this.texLib);
+      this.gameScene.applyQuality(preset, this.player, this.texLib);
       this.lighting.setQuality(preset);
     });
 
@@ -214,13 +214,22 @@ class HospitalNightmareApp {
   }
 
   loop(now) {
-    const rawDt = (now - this.lastFrame) / 1000;
+    requestAnimationFrame(this.loop);
+
+    // Frame-rate cap for rock-solid, cool 30 FPS on Rendah (Snapdragon 680)
+    const preset = this.perf.getPreset();
+    const minInterval = 1000 / preset.targetFps - 1.5;
+    const elapsedMs = now - this.lastFrame;
+    if (elapsedMs < minInterval) return;
+
+    const rawDt = elapsedMs / 1000;
     this.lastFrame = now;
     const dt = Math.min(0.05, Math.max(0.001, rawDt));
     this.clockTime += dt;
 
     this.perf.tick(dt);
-    this.lighting.update(dt, this.clockTime);
+    const focusPos = this.state === 'PLAYING' ? this.player.position : this.gameScene.camera.position;
+    this.lighting.update(dt, this.clockTime, focusPos);
     this.interaction.updateDoors(dt);
 
     // Subtle bob on uncollected key/fuse pickups
@@ -255,14 +264,13 @@ class HospitalNightmareApp {
         objective,
         prompt,
         fps: this.perf.fps,
-        qualityLabel: this.perf.getPreset().label,
+        qualityLabel: preset.label,
         hospital: this.hospital,
         powerRestored: this.objectives.powerRestored,
       });
     }
 
     this.gameScene.render();
-    requestAnimationFrame(this.loop);
   }
 }
 

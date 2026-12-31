@@ -1,4 +1,4 @@
-// lighting.js — Cinematic horror lighting, flickering fluorescents, emergency glow & floating dust motes
+// lighting.js — Optimized horror lighting capped at max 4 local lights on Rendah (3 closest ceiling + 1 flashlight)
 import * as THREE from 'three';
 
 export class LightingSystem {
@@ -6,28 +6,24 @@ export class LightingSystem {
     this.scene = scene;
     this.hospital = hospital;
     this.powerRestored = false;
-    this.ceilingLights = [];
+    this.maxCeilingLights = 3;
+    this.lightCandidates = [];
+    this.activePool = [];
     this.dustPoints = null;
     this.blackoutTimer = 18.0;
     this.blackoutActive = 0;
 
     this.initBaseAmbient();
     this.initCeilingLights();
-    this.initDustMotes(180);
   }
 
   initBaseAmbient() {
-    // Low moody ambient so corridors are dark and scary, yet architectural silhouettes stay crisp & readable
-    this.hemiLight = new THREE.HemisphereLight(0x526b7d, 0x1a1e22, 0.42);
+    // Low moody fill so corridors stay eerie yet readable with zero extra PointLights
+    this.hemiLight = new THREE.HemisphereLight(0x526b7d, 0x1a1e22, 0.48);
     this.scene.add(this.hemiLight);
-
-    // Subtle cool night moonlight tint coming softly from top windows
-    this.ambient = new THREE.AmbientLight(0x283642, 0.36);
-    this.scene.add(this.ambient);
   }
 
   initCeilingLights() {
-    // Select key ceiling fixtures to carry real dynamic PointLights (budget-friendly for Android WebView!)
     const keyRooms = new Set([
       'koridor_n', 'koridor_w', 'koridor_e', 'resepsionis', 'entrance',
       'operasi', 'igd', 'dokter', 'farmasi', 'admin',
@@ -41,12 +37,7 @@ export class LightingSystem {
 
       const isEmergency = a.roomId === 'igd' || a.roomId === 'entrance';
       const baseColor = isEmergency ? 0xff7b66 : a.roomId === 'operasi' ? 0xc2f0ff : 0xcde4e8;
-      const light = new THREE.PointLight(baseColor, isEmergency ? 9.5 : 8.0, 15.0, 1.5);
-      light.position.set(a.x, a.y - 0.1, a.z);
-      light.castShadow = false;
-      this.scene.add(light);
-      this.ceilingLights.push({
-        light,
+      this.lightCandidates.push({
         anchor: a,
         baseColor,
         isEmergency,
@@ -55,6 +46,15 @@ export class LightingSystem {
       });
     });
 
+    // Allocate a fixed reusable pool of PointLights so shader uniform count stays tiny (max 3 on Rendah!)
+    for (let i = 0; i < 7; i++) {
+      const l = new THREE.PointLight(0xcde4e8, 0, 14.0, 1.5);
+      l.castShadow = false;
+      l.visible = false;
+      this.scene.add(l);
+      this.activePool.push(l);
+    }
+
     this.applyPowerState();
   }
 
@@ -62,7 +62,11 @@ export class LightingSystem {
     if (this.dustPoints) {
       this.scene.remove(this.dustPoints);
       this.dustPoints.geometry.dispose();
+      this.dustPoints.material.dispose();
+      this.dustPoints = null;
     }
+    if (count <= 0) return;
+
     const geo = new THREE.BufferGeometry();
     const pos = new Float32Array(count * 3);
     for (let i = 0; i < count; i++) {
@@ -75,7 +79,7 @@ export class LightingSystem {
       color: 0xd8e2e6,
       size: 0.032,
       transparent: true,
-      opacity: 0.34,
+      opacity: 0.32,
       depthWrite: false,
     });
     this.dustPoints = new THREE.Points(geo, mat);
@@ -83,9 +87,13 @@ export class LightingSystem {
   }
 
   setQuality(preset) {
+    this.maxCeilingLights = Math.min(preset.maxCeilingLights, this.activePool.length);
     this.initDustMotes(preset.dustCount);
-    this.ceilingLights.forEach((cl, idx) => {
-      cl.light.visible = idx < preset.maxLights;
+    this.activePool.forEach((l, idx) => {
+      if (idx >= this.maxCeilingLights) {
+        l.visible = false;
+        l.intensity = 0;
+      }
     });
   }
 
@@ -96,16 +104,13 @@ export class LightingSystem {
 
   applyPowerState() {
     if (this.powerRestored) {
-      this.hemiLight.intensity = 0.68;
-      this.ambient.intensity = 0.55;
+      this.hemiLight.intensity = 0.85;
       this.hospital.lightAnchors.forEach((a) => {
         a.tubeMat.emissive.setHex(a.roomId === 'operasi' ? 0xb5f3ff : 0xdff5ff);
         a.tubeMat.emissiveIntensity = 1.65;
       });
     } else {
-      // Dim creepy post-outage emergency mood
-      this.hemiLight.intensity = 0.38;
-      this.ambient.intensity = 0.28;
+      this.hemiLight.intensity = 0.48;
       this.hospital.lightAnchors.forEach((a) => {
         if (a.roomId === 'igd' || a.roomId === 'entrance') {
           a.tubeMat.emissive.setHex(0xff5240);
@@ -121,7 +126,7 @@ export class LightingSystem {
     }
   }
 
-  update(dt, time) {
+  update(dt, time, focusPos) {
     // Occasional brief hospital electrical surge dip
     if (!this.powerRestored) {
       this.blackoutTimer -= dt;
@@ -133,22 +138,47 @@ export class LightingSystem {
     const surgeMult = this.blackoutActive > 0 ? (Math.sin(time * 38) > 0.35 ? 0.25 : 0.72) : 1.0;
     if (this.blackoutActive > 0) this.blackoutActive -= dt;
 
-    for (const cl of this.ceilingLights) {
-      let mult = this.powerRestored ? 1.55 : cl.isEmergency ? 0.95 : (cl.anchor.roomId === 'koridor_n' || cl.anchor.roomId === 'resepsionis' ? 0.42 : 0.16);
+    // Pick only the N closest ceiling fixtures to the camera/player so active lights stay <= maxCeilingLights
+    const fx = focusPos ? focusPos.x : 0;
+    const fz = focusPos ? focusPos.z : 0;
+    const ranked = this.lightCandidates
+      .map((c) => {
+        const dx = c.anchor.x - fx;
+        const dz = c.anchor.z - fz;
+        return { c, d2: dx * dx + dz * dz };
+      })
+      .sort((a, b) => a.d2 - b.d2);
+
+    for (let i = 0; i < this.activePool.length; i++) {
+      const light = this.activePool[i];
+      if (i >= this.maxCeilingLights || i >= ranked.length) {
+        light.visible = false;
+        continue;
+      }
+      const cl = ranked[i].c;
+      let mult = this.powerRestored
+        ? 1.55
+        : cl.isEmergency
+          ? 0.95
+          : cl.anchor.roomId === 'koridor_n' || cl.anchor.roomId === 'resepsionis'
+            ? 0.45
+            : 0.22;
       if (cl.anchor.flicker) {
         const wave = Math.sin(time * 7.3 + cl.phase) * Math.sin(time * 19.1 + cl.phase * 0.7);
         if (wave > 0.72) mult *= 0.2;
         else if (wave > 0.55) mult *= 0.65;
       }
-      cl.light.intensity = cl.baseIntensity * mult * surgeMult;
-      if (this.powerRestored) {
-        cl.light.color.setHex(cl.anchor.roomId === 'operasi' ? 0xbef2ff : 0xdeeff2);
-      } else {
-        cl.light.color.setHex(cl.baseColor);
-      }
+      light.visible = true;
+      light.position.set(cl.anchor.x, cl.anchor.y - 0.1, cl.anchor.z);
+      light.intensity = cl.baseIntensity * mult * surgeMult;
+      light.color.setHex(
+        this.powerRestored
+          ? cl.anchor.roomId === 'operasi' ? 0xbef2ff : 0xdeeff2
+          : cl.baseColor
+      );
     }
 
-    // Gentle upward drift of suspended hospital dust particles
+    // Gentle upward drift of suspended hospital dust particles (skipped entirely on Rendah)
     if (this.dustPoints) {
       const pos = this.dustPoints.geometry.attributes.position;
       for (let i = 0; i < pos.count; i++) {

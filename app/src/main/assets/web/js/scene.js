@@ -1,94 +1,78 @@
-// scene.js — Sharp Three.js r188 renderer + optional subtle postprocessing 6.39.6 bloom (HIGH only)
+// scene.js — Optimized Three.js r188 renderer (no postprocessing, linear fog culling, Snapdragon 680 ready)
 import * as THREE from 'three';
-import { EffectComposer, RenderPass, EffectPass, BloomEffect, ToneMappingEffect, ToneMappingMode } from 'postprocessing';
 
 export class GameScene {
   constructor(canvas, perfManager) {
     this.canvas = canvas;
     this.perf = perfManager;
 
+    const preset = this.perf.getPreset();
+
     this.scene = new THREE.Scene();
     this.scene.background = new THREE.Color(0x06090c);
-    // Subtle deep exponential atmospheric falloff (keeps foreground/midground razor sharp!)
-    this.scene.fog = new THREE.FogExp2(0x070a0d, 0.032);
+    // Linear fog matches short camera.far culling plane for fast per-pixel cost & crisp nearby visibility
+    this.scene.fog = new THREE.Fog(0x070a0d, preset.fogNear, preset.fogFar);
 
-    this.camera = new THREE.PerspectiveCamera(68, window.innerWidth / window.innerHeight, 0.1, 85);
+    this.camera = new THREE.PerspectiveCamera(68, window.innerWidth / window.innerHeight, 0.1, preset.cameraFar);
     this.scene.add(this.camera);
 
-    const preset = this.perf.getPreset();
     this.renderer = new THREE.WebGLRenderer({
       canvas: this.canvas,
-      antialias: true,
+      antialias: preset.antialias,
       powerPreference: 'high-performance',
       stencil: false,
+      depth: true,
     });
     this.renderer.outputColorSpace = THREE.SRGBColorSpace;
     this.renderer.toneMapping = THREE.ACESFilmicToneMapping;
     this.renderer.toneMappingExposure = 1.08;
     this.renderer.shadowMap.enabled = preset.shadows;
-    this.renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+    this.renderer.shadowMap.autoUpdate = preset.shadows;
+    this.renderer.shadowMap.type = THREE.BasicShadowMap;
     this.renderer.setPixelRatio(this.perf.getTargetPixelRatio(preset));
     this.renderer.setSize(window.innerWidth, window.innerHeight, false);
-
-    this.composer = null;
-    this.useComposer = false;
-    this.setupPostprocessing(preset);
 
     this.onResize = this.resize.bind(this);
     window.addEventListener('resize', this.onResize);
   }
 
-  setupPostprocessing(preset) {
-    if (this.composer) {
-      this.composer.dispose();
-      this.composer = null;
-    }
-    this.useComposer = false;
-
-    if (preset.useComposer) {
-      try {
-        const composer = new EffectComposer(this.renderer, { frameBufferType: THREE.HalfFloatType });
-        composer.addPass(new RenderPass(this.scene, this.camera));
-        // Subtle crisp high-threshold bloom ONLY on bright fluorescent tubes, EXIT signs & ECG monitors
-        const bloom = new BloomEffect({
-          intensity: 0.24,
-          luminanceThreshold: 0.92,
-          luminanceSmoothing: 0.16,
-          mipmapBlur: true,
-        });
-        const tone = new ToneMappingEffect({ mode: ToneMappingMode.ACES_FILMIC });
-        composer.addPass(new EffectPass(this.camera, bloom, tone));
-        this.composer = composer;
-        this.useComposer = true;
-      } catch (err) {
-        console.warn('Postprocessing fallback to direct WebGLRenderer:', err);
-        this.useComposer = false;
-      }
-    }
-  }
-
-  applyQuality(preset, playerFlashlight, texLib) {
+  applyQuality(preset, player, texLib) {
+    // Shadows
     this.renderer.shadowMap.enabled = preset.shadows;
-    if (playerFlashlight) {
-      playerFlashlight.castShadow = preset.shadows;
-      if (preset.shadows && playerFlashlight.shadow.mapSize.x !== preset.shadowSize) {
-        playerFlashlight.shadow.mapSize.set(preset.shadowSize, preset.shadowSize);
-        if (playerFlashlight.shadow.map) {
-          playerFlashlight.shadow.map.dispose();
-          playerFlashlight.shadow.map = null;
+    this.renderer.shadowMap.autoUpdate = preset.shadows;
+    if (player) {
+      if (player.flashlight) {
+        player.flashlight.castShadow = preset.shadows;
+        if (preset.shadows && player.flashlight.shadow.mapSize.x !== preset.shadowSize) {
+          player.flashlight.shadow.mapSize.set(preset.shadowSize, preset.shadowSize);
+          if (player.flashlight.shadow.map) {
+            player.flashlight.shadow.map.dispose();
+            player.flashlight.shadow.map = null;
+          }
         }
       }
+      if (player.handBounce) {
+        player.handBounce.visible = preset.useHandBounce;
+      }
     }
+
+    // Short view distance + matching linear fog
+    this.camera.far = preset.cameraFar;
+    this.camera.updateProjectionMatrix();
+    if (this.scene.fog && this.scene.fog.isFog) {
+      this.scene.fog.near = preset.fogNear;
+      this.scene.fog.far = preset.fogFar;
+    } else {
+      this.scene.fog = new THREE.Fog(0x070a0d, preset.fogNear, preset.fogFar);
+    }
+
     if (texLib) {
       const maxA = Math.min(this.renderer.capabilities.getMaxAnisotropy(), preset.anisotropyCap);
       texLib.setAnisotropy(maxA);
     }
+
     this.renderer.setPixelRatio(this.perf.getTargetPixelRatio(preset));
     this.renderer.setSize(window.innerWidth, window.innerHeight, false);
-    this.setupPostprocessing(preset);
-    if (this.composer) {
-      this.composer.setSize(window.innerWidth, window.innerHeight);
-    }
   }
 
   resize() {
@@ -99,20 +83,14 @@ export class GameScene {
     const preset = this.perf.getPreset();
     this.renderer.setPixelRatio(this.perf.getTargetPixelRatio(preset));
     this.renderer.setSize(w, h, false);
-    if (this.composer) this.composer.setSize(w, h);
   }
 
   render() {
-    if (this.useComposer && this.composer) {
-      this.composer.render();
-    } else {
-      this.renderer.render(this.scene, this.camera);
-    }
+    this.renderer.render(this.scene, this.camera);
   }
 
   dispose() {
     window.removeEventListener('resize', this.onResize);
-    if (this.composer) this.composer.dispose();
     this.renderer.dispose();
   }
 }
